@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Node.js 18.3 or later, access to texel.run, and a Texel API key in TEXEL_KEY.
 metadata:
   author: texellabs
-  version: "1.0.0"
+  version: "1.0.1"
   homepage: https://texel.run/docs#skill
 ---
 

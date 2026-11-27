@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const SITE = "https://texel.run";
 const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
 
@@ -32,6 +32,8 @@ const KEY = keyOf();
 const POLL_MS = Number(process.env.TEXEL_POLL_MS) || 3_000;
 /** How long one request may take. */
 const REQUEST_MS = 120_000;
+/** The waits before a read that failed goes again: 2, 4, and 8 seconds by default. */
+const READ_RETRIES = [1, 2, 4].map((times) => times * Math.min(POLL_MS, 2_000));
 /** How long make and get wait for an output, and rent for an instance, by default. */
 const OUTPUT_WAIT_SECONDS = 1_200;
 const INSTANCE_WAIT_SECONDS = 600;
@@ -130,16 +132,30 @@ async function request(method, path, { body, open = false, raw = false } = {}) {
   if (KEY) headers.Authorization = `Bearer ${KEY}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let response;
-  try {
-    response = await fetch(`${API}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_MS),
-    });
-  } catch (error) {
-    refuse(`Texel did not answer ${method} ${path}: ${error.message}`);
+  let failure;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      response = await fetch(`${API}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_MS),
+      });
+    } catch (error) {
+      response = undefined;
+      failure = error;
+    }
+    // A read goes again when it met no answer or a gateway between failed (27 Nov 2026: one
+    // dropped read of a voice stopped the helper while the voice was made). A POST never goes
+    // twice, so it never pays twice.
+    const again =
+      method === "GET" &&
+      attempt < READ_RETRIES.length &&
+      (!response || [502, 503, 504].includes(response.status));
+    if (!again) break;
+    await sleep(READ_RETRIES[attempt]);
   }
+  if (!response) refuse(`Texel did not answer ${method} ${path}: ${failure.message}`);
   if (raw && response.ok) {
     return {
       bytes: Buffer.from(await response.arrayBuffer()),
@@ -273,13 +289,26 @@ async function saveFile(job, out) {
   return path;
 }
 
+/** A read during a wait: a refusal names the command that reads the job again. */
+async function readAgain(path, next) {
+  try {
+    return await request("GET", path);
+  } catch (error) {
+    if (error instanceof Refusal) refuse(`${error.message}\n${next}`);
+    throw error;
+  }
+}
+
 /** Reads an output until it is ready or failed, or until the wait ends. */
 async function waitForOutput(job, seconds) {
   const until = Date.now() + seconds * 1_000;
   let current = job;
   while (current.status === "making" && Date.now() + POLL_MS <= until) {
     await sleep(POLL_MS);
-    current = await request("GET", `/outputs/${current.id}`);
+    current = await readAgain(
+      `/outputs/${current.id}`,
+      `The output goes on at Texel. Read it again with: node texel.mjs get ${current.id} --wait`,
+    );
   }
   return current;
 }
@@ -453,7 +482,10 @@ async function waitForInstance(instance, seconds) {
   let current = instance;
   while (current.status === "starting" && Date.now() + POLL_MS <= until) {
     await sleep(POLL_MS);
-    current = await request("GET", `/instances/${current.id}`);
+    current = await readAgain(
+      `/instances/${current.id}`,
+      `The instance goes on at Texel. Read it again with: node texel.mjs instance ${current.id} --wait, or end it with: node texel.mjs end ${current.id}`,
+    );
   }
   return current;
 }
