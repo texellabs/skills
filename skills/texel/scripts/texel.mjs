@@ -1,0 +1,579 @@
+#!/usr/bin/env node
+// The helper of the Texel skill: it makes images, video, voice, and 3D assets, and rents NVIDIA
+// GPUs, through the API of Texel (https://texel.run/docs#api), with the API key in TEXEL_KEY.
+// Node.js 18.3 or later, and no packages. Each command prints one JSON document on stdout. A
+// refusal prints its reason on stderr and exits with 1.
+import { readFileSync } from "node:fs";
+import { readFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const VERSION = "1.0.0";
+const SITE = "https://texel.run";
+const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
+
+/** The API key: TEXEL_KEY of the environment, or a line TEXEL_KEY=… of .env in this folder. */
+function keyOf() {
+  const set = (process.env.TEXEL_KEY || "").trim();
+  if (set) return set;
+  let text;
+  try {
+    text = readFileSync(".env", "utf8");
+  } catch {
+    return "";
+  }
+  const line = /^\s*(?:export\s+)?TEXEL_KEY\s*=\s*(.*?)\s*$/m.exec(text);
+  return line ? line[1].replace(/^(["'])(.*)\1$/, "$2") : "";
+}
+
+const KEY = keyOf();
+/** How often a job is read again while it runs. */
+const POLL_MS = Number(process.env.TEXEL_POLL_MS) || 3_000;
+/** How long one request may take. */
+const REQUEST_MS = 120_000;
+/** How long make and get wait for an output, and rent for an instance, by default. */
+const OUTPUT_WAIT_SECONDS = 1_200;
+const INSTANCE_WAIT_SECONDS = 600;
+
+/** The file types of an output, with the extensions a saved file may take. */
+const EXTENSIONS = {
+  "image/jpeg": ["jpeg", "jpg"],
+  "image/png": ["png"],
+  "image/webp": ["webp"],
+  "video/mp4": ["mp4"],
+  "audio/mpeg": ["mp3"],
+  "audio/wav": ["wav"],
+  "model/gltf-binary": ["glb"],
+};
+
+/** The source image of a 3D asset: its types, and its largest size. */
+const SOURCE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" };
+const SOURCE_MAX_BYTES = 2 * 1024 * 1024;
+
+const OUTPUT_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+const USAGE = `Texel skill helper ${VERSION}: outputs and GPU rentals on Texel, paid in Texel credits.
+
+Usage: node texel.mjs <command> [options]
+
+Outputs
+  models [--kind image|video|voice|3d]   The models that make outputs now, with their prices
+  make --model <id> [options]            Makes an output, waits for it, and saves its file
+    --prompt <text>                      What to make, or the words a voice says
+    --size <WxH> | --width <px> --height <px>   The size of an image
+    --aspect-ratio <16:9|9:16|1:1>       The shape of a video
+    --seconds <n>                        The length of a video
+    --image <file or output id>          The source image of a 3D asset
+    --out <path>                         Where the file goes (a folder or a file name)
+    --no-wait                            Start it, print its id, and stop
+    --wait-seconds <n>                   How long to wait (default ${OUTPUT_WAIT_SECONDS})
+  get <id> [--out <path>] [--wait]       Reads an output, and saves its file once ready
+  outputs                                Your outputs of the last day
+
+Credits
+  balance                                Your Texel credits, and what you spent today
+
+GPU rental
+  gpus                                   The GPUs open to rent, with their rates
+  ssh-keys                               Your SSH keys
+  add-ssh-key [--file <key.pub>] [--name <name>]   Adds a public SSH key
+  rent --gpu <id> | --min-vram <GB>      Rents a GPU and waits until it runs
+  instances                              Your instances
+  instance <id> [--wait]                 One instance, with its SSH command
+  end <id>                               Ends an instance
+
+Environment
+  TEXEL_KEY       Your API key (txk_...), made on ${SITE}/api
+  TEXEL_API_URL   The API (default ${SITE}/api/v1)
+`;
+
+class Refusal extends Error {}
+
+function refuse(message) {
+  throw new Refusal(message);
+}
+
+function print(value) {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+/** Credits from micro-credits. */
+function credits(micros) {
+  return Math.round(micros) / 1_000_000;
+}
+
+/** What to do after a refusal of the API, by its status. */
+const HINTS = {
+  401: `Set TEXEL_KEY to an API key made on ${SITE}/api.`,
+  402: `The wallet of this key has too few Texel credits: buy credits on ${SITE}/billing.`,
+  403: `The owner of this key changes its stop and its spend cap on ${SITE}/api.`,
+  429: `Wait, or raise the spend cap of the key on ${SITE}/api.`,
+  503: "Texel cannot do this right now. Try again later.",
+};
+
+/**
+ * One request to the API. A route open to everyone sends the key when there is one; any other
+ * route needs it, since a request with no key would ask for an x402 payment.
+ */
+async function request(method, path, { body, open = false, raw = false } = {}) {
+  if (!KEY && !open) {
+    refuse(
+      `No API key. Make one on ${SITE}/api (sign in with your wallet, buy Texel credits in Billing, then press Make key), and set TEXEL_KEY to it.`,
+    );
+  }
+  const headers = { "User-Agent": `texel-skill/${VERSION}` };
+  if (KEY) headers.Authorization = `Bearer ${KEY}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(`${API}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_MS),
+    });
+  } catch (error) {
+    refuse(`Texel did not answer ${method} ${path}: ${error.message}`);
+  }
+  if (raw && response.ok) {
+    return {
+      bytes: Buffer.from(await response.arrayBuffer()),
+      type: (response.headers.get("content-type") || "").split(";")[0].trim(),
+    };
+  }
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = undefined;
+  }
+  if (!response.ok) {
+    const message = data?.error?.message || text.slice(0, 300) || "no reason given";
+    const hint = HINTS[response.status];
+    refuse(`Texel answered ${response.status}: ${message}${hint ? `\n${hint}` : ""}`);
+  }
+  return data;
+}
+
+// Outputs.
+
+function modelView(model) {
+  return {
+    id: model.id,
+    kind: model.kind,
+    name: model.model,
+    priceCredits: model.priceUsd,
+    per: model.unit,
+    ...(model.imageSizes
+      ? { sizes: model.imageSizes.map((size) => `${size.width}x${size.height}`) }
+      : {}),
+    ...(model.videoAspectRatios ? { aspectRatios: model.videoAspectRatios } : {}),
+    ...(model.kind === "video" ? { seconds: model.videoSeconds ?? [5] } : {}),
+    ...(model.typicalSeconds === undefined ? {} : { typicalSeconds: model.typicalSeconds }),
+    ...(model.typicalSecondsLongest === undefined
+      ? {}
+      : { typicalSecondsLongest: model.typicalSecondsLongest }),
+  };
+}
+
+/** An output as the helper prints it: never its base64. */
+function outputView(job) {
+  const { output } = job;
+  return {
+    id: job.id,
+    model: job.model,
+    status: job.status,
+    createdAt: job.createdAt,
+    ...(job.prompt ? { prompt: job.prompt } : {}),
+    priceCredits: credits(job.price.micros),
+    free: job.free,
+    ...(job.failure === undefined
+      ? {}
+      : { failure: job.failure, note: "Its credits, or its free output, came back." }),
+    ...(output
+      ? {
+          kind: output.kind,
+          mimeType: output.mimeType,
+          ...(output.kind === "image" ? { width: output.width, height: output.height } : {}),
+          ...(output.kind === "video"
+            ? { seconds: output.seconds, aspectRatio: output.aspectRatio }
+            : {}),
+          ...(output.kind === "voice" ? { characters: output.characters } : {}),
+        }
+      : {}),
+  };
+}
+
+function wholeNumber(value, name) {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number <= 0) refuse(`--${name} takes a whole number`);
+  return number;
+}
+
+/** The source image of a 3D asset as a data URL: a file, or an image output of yours. */
+async function sourceImage(source) {
+  const path = resolve(source);
+  const file = await stat(path).catch(() => null);
+  let bytes;
+  let type;
+  if (file?.isFile()) {
+    type = SOURCE_TYPES[extname(path).slice(1).toLowerCase()];
+    if (!type) refuse("--image takes a PNG, JPEG, or WebP file");
+    bytes = await readFile(path);
+  } else if (OUTPUT_ID.test(source)) {
+    ({ bytes, type } = await request("GET", `/outputs/${source}/file`, { raw: true }));
+    if (!Object.values(SOURCE_TYPES).includes(type)) {
+      refuse(`The output ${source} is no image: it is ${type || "a file of no type"}`);
+    }
+  } else {
+    refuse(`--image takes a file or the id of an image output: no file at ${path}`);
+  }
+  if (bytes.length > SOURCE_MAX_BYTES) {
+    refuse(
+      `The source image holds ${bytes.length} bytes, and a 3D asset takes at most ${SOURCE_MAX_BYTES} (2 MB). Make it smaller first.`,
+    );
+  }
+  return `data:${type};base64,${bytes.toString("base64")}`;
+}
+
+/** The extensions of media files that a saved file trades for the extension of its real type. */
+const MEDIA_EXTENSIONS = new Set([
+  ...Object.values(EXTENSIONS).flat(),
+  ...["gif", "avif", "mov", "webm", "m4a", "ogg", "gltf", "obj", "fbx", "usdz"],
+]);
+
+/**
+ * Where a file goes: a folder takes <id>.<ext>, and a file name takes the extension of the type of
+ * the file, so hero.png holding a JPEG is saved as hero.jpeg. The answer names the path.
+ */
+async function filePathFor(job, out) {
+  const extensions = EXTENSIONS[job.output.mimeType] ?? ["bin"];
+  const name = `${job.id}.${extensions[0]}`;
+  if (!out) return resolve(name);
+  const path = resolve(out.replace(/^~(?=$|\/)/, homedir()));
+  const existing = await stat(path).catch(() => null);
+  if (existing?.isDirectory() || /[/\\]$/.test(out)) return join(path, name);
+  const extension = extname(path).slice(1).toLowerCase();
+  if (extensions.includes(extension)) return path;
+  const stem = MEDIA_EXTENSIONS.has(extension) ? path.slice(0, -extension.length - 1) : path;
+  return `${stem}.${extensions[0]}`;
+}
+
+async function saveFile(job, out) {
+  const path = await filePathFor(job, out);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, Buffer.from(job.output.base64, "base64"));
+  return path;
+}
+
+/** Reads an output until it is ready or failed, or until the wait ends. */
+async function waitForOutput(job, seconds) {
+  const until = Date.now() + seconds * 1_000;
+  let current = job;
+  while (current.status === "making" && Date.now() + POLL_MS <= until) {
+    await sleep(POLL_MS);
+    current = await request("GET", `/outputs/${current.id}`);
+  }
+  return current;
+}
+
+/** Prints a read output; saves its file once ready. A failed one exits with 1. */
+async function finishOutput(job, out) {
+  if (job.status === "ready" && job.output) {
+    print({ ...outputView(job), file: await saveFile(job, out) });
+    return;
+  }
+  if (job.status === "making") {
+    print({
+      ...outputView(job),
+      next: `Still being made. Read it again with: node texel.mjs get ${job.id} --wait`,
+    });
+    return;
+  }
+  print(outputView(job));
+  process.exitCode = 1;
+}
+
+async function models(options) {
+  const kinds = ["image", "video", "voice", "3d"];
+  if (options.kind && !kinds.includes(options.kind)) {
+    refuse(`--kind takes ${kinds.join(", ")}`);
+  }
+  const { data } = await request("GET", "/models", { open: true });
+  print(
+    data
+      .filter((model) => model.listed !== false)
+      .filter((model) => !options.kind || model.kind === options.kind)
+      .map(modelView),
+  );
+}
+
+async function make(options) {
+  if (!options.model) refuse("make takes --model <id>: run models for the ids");
+  const body = { model: options.model };
+  if (options.prompt !== undefined) body.prompt = options.prompt;
+  if (options.size !== undefined) {
+    const size = /^(\d+)x(\d+)$/i.exec(options.size);
+    if (!size) refuse("--size takes WIDTHxHEIGHT, such as 1024x768");
+    body.width = Number(size[1]);
+    body.height = Number(size[2]);
+  }
+  const width = wholeNumber(options.width, "width");
+  const height = wholeNumber(options.height, "height");
+  if (width !== undefined) body.width = width;
+  if (height !== undefined) body.height = height;
+  if (options["aspect-ratio"] !== undefined) body.aspectRatio = options["aspect-ratio"];
+  const seconds = wholeNumber(options.seconds, "seconds");
+  if (seconds !== undefined) body.seconds = seconds;
+  if (options.image !== undefined) body.image = await sourceImage(options.image);
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? OUTPUT_WAIT_SECONDS;
+  // Checked before the request, so a bad path costs nothing.
+  if (options.out !== undefined && !options.out.trim()) refuse("--out takes a path");
+  const started = await request("POST", "/outputs", { body });
+  if (options["no-wait"]) {
+    print({
+      ...outputView(started),
+      next: `Read it with: node texel.mjs get ${started.id} --wait`,
+    });
+    return;
+  }
+  await finishOutput(await waitForOutput(started, wait), options.out);
+}
+
+async function get(id, options) {
+  if (!id || !OUTPUT_ID.test(id)) refuse("get takes the id of an output");
+  const job = await request("GET", `/outputs/${id}`);
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? OUTPUT_WAIT_SECONDS;
+  await finishOutput(options.wait ? await waitForOutput(job, wait) : job, options.out);
+}
+
+async function outputs() {
+  const { data } = await request("GET", "/outputs");
+  print(data.map(outputView));
+}
+
+async function balance() {
+  const answer = await request("GET", "/credits?days=1");
+  const today = new Date().toISOString().slice(0, 10);
+  const spent = answer.spend?.find((day) => day.day === today)?.micros ?? 0;
+  print({
+    balanceCredits: credits(answer.balanceMicros),
+    spentTodayCredits: credits(spent),
+    ...(answer.pending?.length ? { depositsWaiting: answer.pending.length } : {}),
+  });
+}
+
+// GPU rental.
+
+function instanceView(instance) {
+  const { ssh, jupyter } = instance;
+  const login = ssh ? `${ssh.user}@${ssh.host} -p ${ssh.port}` : null;
+  return {
+    id: instance.id,
+    gpu: instance.gpu,
+    status: instance.status,
+    createdAt: instance.createdAt,
+    runningAt: instance.runningAt,
+    endedAt: instance.endedAt,
+    endReason: instance.endReason,
+    rateCreditsPerHour: credits(instance.rateMicrosPerHour),
+    creditsSoFar: credits(instance.creditsMicros),
+    paidSeconds: instance.paidSeconds,
+    diskGb: instance.diskGb,
+    ssh: login ? `ssh ${login}` : null,
+    jupyter:
+      jupyter && login
+        ? {
+            tunnel: `ssh -N -L ${jupyter.port}:localhost:${jupyter.port} ${login}`,
+            url: `http://localhost:${jupyter.port}/?token=${jupyter.token}`,
+          }
+        : null,
+  };
+}
+
+async function gpus() {
+  const answer = await request("GET", "/gpus", { open: true });
+  if (Array.isArray(answer.data)) {
+    print(answer.data);
+    return;
+  }
+  print({
+    open: answer.open,
+    note: `Rates per hour are on ${SITE}/marketplace, and rent prints the rate of the instance.`,
+  });
+}
+
+async function sshKeys() {
+  const { data } = await request("GET", "/ssh-keys");
+  print(data);
+}
+
+/**
+ * Adds a public key: the file given, or the first of ~/.ssh/texel.pub (the key of the docs of
+ * Texel), ~/.ssh/id_ed25519.pub, and ~/.ssh/id_rsa.pub.
+ */
+async function addSshKey(options) {
+  const candidates = options.file
+    ? [resolve(options.file.replace(/^~(?=$|\/)/, homedir()))]
+    : ["texel.pub", "id_ed25519.pub", "id_rsa.pub"].map((name) => join(homedir(), ".ssh", name));
+  let path;
+  let text;
+  for (const candidate of candidates) {
+    text = await readFile(candidate, "utf8").catch(() => undefined);
+    if (text !== undefined) {
+      path = candidate;
+      break;
+    }
+  }
+  if (!path) {
+    refuse(
+      options.file
+        ? `No file at ${candidates[0]}`
+        : 'No public key in ~/.ssh. Make one with: ssh-keygen -t ed25519 -f ~/.ssh/texel -C "texel", then run add-ssh-key again.',
+    );
+  }
+  // Only the public half ever leaves the computer.
+  if (!path.endsWith(".pub") || /PRIVATE KEY/.test(text)) {
+    refuse("add-ssh-key takes the public key, a .pub file, never the private key");
+  }
+  const publicKey = text.trim().split(/\r?\n/)[0];
+  const name = (options.name || basename(path, ".pub")).slice(0, 40);
+  print(await request("POST", "/ssh-keys", { body: { name, publicKey } }));
+}
+
+async function waitForInstance(instance, seconds) {
+  const until = Date.now() + seconds * 1_000;
+  let current = instance;
+  while (current.status === "starting" && Date.now() + POLL_MS <= until) {
+    await sleep(POLL_MS);
+    current = await request("GET", `/instances/${current.id}`);
+  }
+  return current;
+}
+
+function printInstance(instance) {
+  const view = instanceView(instance);
+  if (instance.status === "starting") {
+    print({
+      ...view,
+      next: `Still starting. Read it again with: node texel.mjs instance ${instance.id} --wait`,
+    });
+    return;
+  }
+  if (instance.status === "running") {
+    print({
+      ...view,
+      next: `It costs ${view.rateCreditsPerHour} credits an hour until you end it: node texel.mjs end ${instance.id}`,
+    });
+    return;
+  }
+  print(view);
+}
+
+async function rent(options) {
+  let body;
+  if (options.gpu) body = { gpu: options.gpu };
+  else if (options["min-vram"] !== undefined) {
+    body = { minVramGb: wholeNumber(options["min-vram"], "min-vram") };
+  } else refuse("rent takes --gpu <id> or --min-vram <GB>: run gpus for the ids");
+  const { data: keys } = await request("GET", "/ssh-keys");
+  if (keys.length === 0) {
+    refuse("Add a public SSH key first: node texel.mjs add-ssh-key --file ~/.ssh/id_ed25519.pub");
+  }
+  const started = await request("POST", "/instances", { body });
+  if (options["no-wait"]) {
+    printInstance(started);
+    return;
+  }
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? INSTANCE_WAIT_SECONDS;
+  printInstance(await waitForInstance(started, wait));
+}
+
+async function instances() {
+  const { data } = await request("GET", "/instances");
+  print(data.map(instanceView));
+}
+
+async function instance(id, options) {
+  if (!id || !OUTPUT_ID.test(id)) refuse("instance takes the id of an instance");
+  const read = await request("GET", `/instances/${id}`);
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? INSTANCE_WAIT_SECONDS;
+  printInstance(options.wait ? await waitForInstance(read, wait) : read);
+}
+
+async function end(id) {
+  if (!id || !OUTPUT_ID.test(id)) refuse("end takes the id of an instance");
+  print(instanceView(await request("POST", `/instances/${id}/terminate`)));
+}
+
+const OPTIONS = {
+  kind: { type: "string" },
+  model: { type: "string" },
+  prompt: { type: "string" },
+  size: { type: "string" },
+  width: { type: "string" },
+  height: { type: "string" },
+  "aspect-ratio": { type: "string" },
+  seconds: { type: "string" },
+  image: { type: "string" },
+  out: { type: "string" },
+  "no-wait": { type: "boolean" },
+  wait: { type: "boolean" },
+  "wait-seconds": { type: "string" },
+  gpu: { type: "string" },
+  "min-vram": { type: "string" },
+  file: { type: "string" },
+  name: { type: "string" },
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean" },
+};
+
+async function main() {
+  let parsed;
+  try {
+    parsed = parseArgs({ options: OPTIONS, allowPositionals: true, strict: true });
+  } catch (error) {
+    refuse(`${error.message}\nRun: node texel.mjs --help`);
+  }
+  const { values: options, positionals } = parsed;
+  const [command, argument] = positionals;
+  if (options.version) {
+    print({ version: VERSION });
+    return;
+  }
+  if (options.help || !command || command === "help") {
+    process.stdout.write(USAGE);
+    return;
+  }
+  const commands = {
+    models: () => models(options),
+    make: () => make(options),
+    get: () => get(argument, options),
+    outputs: () => outputs(),
+    balance: () => balance(),
+    gpus: () => gpus(),
+    "ssh-keys": () => sshKeys(),
+    "add-ssh-key": () => addSshKey(options),
+    rent: () => rent(options),
+    instances: () => instances(),
+    instance: () => instance(argument, options),
+    end: () => end(argument),
+  };
+  const run = commands[command];
+  if (!run) refuse(`No command ${command}. Run: node texel.mjs --help`);
+  await run();
+}
+
+main().catch((error) => {
+  process.stderr.write(
+    `texel: ${error instanceof Refusal ? error.message : error.stack || error}\n`,
+  );
+  process.exitCode = 1;
+});
