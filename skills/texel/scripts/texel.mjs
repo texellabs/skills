@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const SITE = "https://texel.run";
 const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
 

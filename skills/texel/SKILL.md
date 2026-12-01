@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Node.js 18.3 or later, access to texel.run, and a Texel API key in TEXEL_KEY.
 metadata:
   author: texellabs
-  version: "1.0.1"
+  version: "1.0.2"
   homepage: https://texel.run/docs#skill
 ---
 
@@ -101,6 +101,8 @@ A rental is a GPU instance with SSH and Jupyter, billed by the second from the m
 - End every instance once its work is done: `node scripts/texel.mjs end <id>`. It costs credits
   until it ends or the credits run out, and its disk ends with it, so copy the results off first.
 - A wallet runs one instance at a time. Check `instances` before you rent.
+- An agent with its own wallet and no key rents with x402 instead: see
+  [references/x402.md](references/x402.md).
 
 ## When Texel refuses
 
@@ -118,8 +120,8 @@ The helper exits with 1 and prints the reason on stderr.
 
 - [references/api.md](references/api.md): every route of the API, for curl or your own code.
 - [references/gpus.md](references/gpus.md): a rental from the first SSH key to its end.
-- [references/x402.md](references/x402.md): an agent with its own wallet pays for each output with
-  x402, in USDG, with no API key.
+- [references/x402.md](references/x402.md): an agent with its own wallet pays for each output and
+  each GPU rental with x402, in USDG, with no API key.
 - The MCP server of Texel gives the same outputs and rentals as tools:
   `claude mcp add --transport http texel https://texel.run/mcp --header "Authorization: Bearer $TEXEL_KEY"`.
 - Every output and rental has an onchain receipt on https://texel.run/receipts.
