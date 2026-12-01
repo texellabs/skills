@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Agent skills of Texel, the onchain GPU cloud on Robinhood Chain.",
-    "version": "1.0.2"
+    "version": "1.0.3"
   },
   "plugins": [
     {
