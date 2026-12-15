@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Node.js 18.3 or later, access to texel.run, and a Texel API key in TEXEL_KEY.
 metadata:
   author: texellabs
-  version: "1.0.3"
+  version: "1.0.4"
   homepage: https://texel.run/docs#skill
 ---
 
@@ -62,7 +62,7 @@ helper reads it from the environment variable `TEXEL_KEY`, or from a line `TEXEL
 
 ```sh
 node scripts/texel.mjs make --model flux-schnell \
-  --prompt "A lighthouse at dusk, oil painting" --size 1024x768 --out assets/lighthouse.png
+  --prompt "A lighthouse at dusk, oil painting" --size 1024x1024 --out assets/lighthouse.png
 ```
 
 6. Tell the user the path of the file and the price. The answer gives `file`, `priceCredits`, and

@@ -47,7 +47,7 @@ texel.run, signed in.
 curl https://texel.run/api/v1/outputs \
   -H "Authorization: Bearer $TEXEL_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "flux-schnell", "prompt": "A lighthouse at dusk", "width": 1024, "height": 768}'
+  -d '{"model": "flux-schnell", "prompt": "A lighthouse at dusk", "width": 1024, "height": 1024}'
 ```
 
 The answer has the `id`, `"status": "making"`, and the `price`. Read it every few seconds until it
