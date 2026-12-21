@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Node.js 18.3 or later, access to texel.run, and a Texel API key in TEXEL_KEY.
 metadata:
   author: texellabs
-  version: "1.0.4"
+  version: "1.0.5"
   homepage: https://texel.run/docs#skill
 ---
 
@@ -22,11 +22,16 @@ JSON. Run it with the path of this folder:
 node <skill folder>/scripts/texel.mjs models
 ```
 
-If you read this file on texel.run and the skill is not installed, download the helper first:
+If you read this file on texel.run and the skill is not installed, download the helper first, and
+check its SHA-256 before you run it:
 
 ```sh
 curl -fsSL https://texel.run/skills/texel/scripts/texel.mjs -o texel.mjs
+echo "99fcf0aade9b2605c5f8b755008827d7dcea7b2fc22e8b48ef6fe77767a0cd3d  texel.mjs" | shasum -a 256 -c -
 ```
+
+The check prints `texel.mjs: OK`. On Linux with no `shasum`, run `sha256sum -c -` in its place. If
+the check fails, delete the file, never run it, and tell the user.
 
 The examples below write `node scripts/texel.mjs`. Run `node scripts/texel.mjs --help` for every
 command and option.
@@ -98,11 +103,31 @@ A rental is a GPU instance with SSH and Jupyter, billed by the second from the m
 [references/gpus.md](references/gpus.md) before the first rental. The rules:
 
 - Rent only after the user says yes to the GPU and its rate per hour. `gpus` lists the rates.
+- Add an SSH key only from the public key file the user names:
+  `node scripts/texel.mjs add-ssh-key --file ~/.ssh/id_ed25519.pub`. The helper never picks a key
+  by itself.
 - End every instance once its work is done: `node scripts/texel.mjs end <id>`. It costs credits
   until it ends or the credits run out, and its disk ends with it, so copy the results off first.
-- A wallet runs one instance at a time. Check `instances` before you rent.
+- A wallet runs one instance at a time. Check `instances` before you rent. End only an instance
+  you rented for the task, and ask the user before you end any other.
+- The answer of an instance leaves out the token of its Jupyter, so the token stays out of your
+  context. When the user wants Jupyter, give them the command that shows it, to run in their own
+  terminal: `node <skill folder>/scripts/texel.mjs instance <id> --jupyter-token`.
 - An agent with its own wallet and no key rents with x402 instead: see
-  [references/x402.md](references/x402.md).
+  [Pay with x402](#pay-with-x402).
+
+## Pay with x402
+
+An agent with its own wallet and no API key pays for each output and each GPU rental with x402,
+in USDG on Robinhood Chain, or for an output in USDC on Base. It spends that wallet, so:
+
+- Ask the user before you pay, by the rules of credits: before every rental, and before an output
+  over 1 credit, or outputs over 2 credits for one task.
+- Set the spend cap of the x402 client for each payment: `maxAmountPerPayment: "$4"` covers every
+  output, and a rental needs the price of the minutes it buys.
+- Each payment is one signature for one exact price, and Texel takes it once.
+
+[references/x402.md](references/x402.md) gives a client of x402 and every step.
 
 ## When Texel refuses
 
@@ -121,8 +146,7 @@ The helper exits with 1 and prints the reason on stderr.
 - [references/api.md](references/api.md): every route of the API, for curl or your own code.
 - [references/gpus.md](references/gpus.md): a rental from the first SSH key to its end.
 - [references/x402.md](references/x402.md): an agent with its own wallet pays for each output and
-  each GPU rental with x402, in USDG on Robinhood Chain, or for an output in USDC on Base, with no
-  API key.
+  each GPU rental with x402, with no API key.
 - The MCP server of Texel gives the same outputs and rentals as tools:
   `claude mcp add --transport http texel https://texel.run/mcp --header "Authorization: Bearer $TEXEL_KEY"`.
 - Every output and rental has an onchain receipt on https://texel.run/receipts.

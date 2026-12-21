@@ -9,7 +9,8 @@ Ask the user before you rent: name the GPU, its rate per hour, and about how lon
 
 ## 1. An SSH key
 
-An instance takes every public SSH key of the wallet. List them, and add one if there is none:
+An instance takes every public SSH key of the wallet. List them, and if there is none, ask the
+user which public key to add:
 
 ```sh
 node scripts/texel.mjs ssh-keys
@@ -17,8 +18,8 @@ ssh-keygen -t ed25519 -f ~/.ssh/texel -C "texel"     # only if the user has no k
 node scripts/texel.mjs add-ssh-key --file ~/.ssh/texel.pub
 ```
 
-`add-ssh-key` sends only the public half, a `.pub` file. With no `--file`, it takes the first of
-`~/.ssh/texel.pub`, `~/.ssh/id_ed25519.pub`, and `~/.ssh/id_rsa.pub`.
+`add-ssh-key` takes the `.pub` file the user names with `--file`, and sends only that public half.
+It never picks a key by itself, and refuses a private key.
 
 ## 2. Pick a GPU
 
@@ -52,8 +53,14 @@ ssh <user>@<host> -p <port> -i ~/.ssh/texel
 scp -P <port> -i ~/.ssh/texel train.py <user>@<host>:~/
 ```
 
-For Jupyter, run the `tunnel` command of the answer, with `-i`, and keep it open. Then open its
-`url`.
+For Jupyter, the user runs the `tunnel` command of the answer, with `-i`, and keeps it open, then
+opens its `url`. Jupyter asks for a token, which the answer leaves out so that it stays out of
+your context. Give the user this command, with the path of the skill folder, to run in their own
+terminal:
+
+```sh
+node <skill folder>/scripts/texel.mjs instance <id> --jupyter-token
+```
 
 ## 5. End it
 

@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const VERSION = "1.0.4";
+const VERSION = "1.0.5";
 const SITE = "https://texel.run";
 const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
 
@@ -79,10 +79,11 @@ Credits
 GPU rental
   gpus                                   The GPUs open to rent, with their rates
   ssh-keys                               Your SSH keys
-  add-ssh-key [--file <key.pub>] [--name <name>]   Adds a public SSH key
+  add-ssh-key --file <key.pub> [--name <name>]   Adds the public SSH key of that file
   rent --gpu <id> | --min-vram <GB>      Rents a GPU and waits until it runs
   instances                              Your instances
   instance <id> [--wait]                 One instance, with its SSH command
+    --jupyter-token                      Adds the token of its Jupyter, for the user to read
   end <id>                               Ends an instance
 
 Environment
@@ -401,7 +402,11 @@ async function balance() {
 
 // GPU rental.
 
-function instanceView(instance) {
+/**
+ * An instance as the helper prints it. The token of its Jupyter is a credential, so it stays out
+ * of the answer an agent reads unless `jupyterToken` asks for it (Snyk W007, 21 Dec 2026).
+ */
+function instanceView(instance, { jupyterToken = false } = {}) {
   const { ssh, jupyter } = instance;
   const login = ssh ? `${ssh.user}@${ssh.host} -p ${ssh.port}` : null;
   return {
@@ -421,7 +426,12 @@ function instanceView(instance) {
       jupyter && login
         ? {
             tunnel: `ssh -N -L ${jupyter.port}:localhost:${jupyter.port} ${login}`,
-            url: `http://localhost:${jupyter.port}/?token=${jupyter.token}`,
+            ...(jupyterToken
+              ? { url: `http://localhost:${jupyter.port}/?token=${jupyter.token}` }
+              : {
+                  url: `http://localhost:${jupyter.port}/`,
+                  tokenLeftOut: `Jupyter asks for a token, left out of this answer. The user reads it in their own terminal with: node texel.mjs instance ${instance.id} --jupyter-token`,
+                }),
           }
         : null,
   };
@@ -445,29 +455,18 @@ async function sshKeys() {
 }
 
 /**
- * Adds a public key: the file given, or the first of ~/.ssh/texel.pub (the key of the docs of
- * Texel), ~/.ssh/id_ed25519.pub, and ~/.ssh/id_rsa.pub.
+ * Adds the public key of the file the user names. It never picks a key of ~/.ssh by itself, so
+ * no key reaches the wallet unless the user chose it (Snyk E004, 21 Dec 2026).
  */
 async function addSshKey(options) {
-  const candidates = options.file
-    ? [resolve(options.file.replace(/^~(?=$|\/)/, homedir()))]
-    : ["texel.pub", "id_ed25519.pub", "id_rsa.pub"].map((name) => join(homedir(), ".ssh", name));
-  let path;
-  let text;
-  for (const candidate of candidates) {
-    text = await readFile(candidate, "utf8").catch(() => undefined);
-    if (text !== undefined) {
-      path = candidate;
-      break;
-    }
-  }
-  if (!path) {
+  if (!options.file) {
     refuse(
-      options.file
-        ? `No file at ${candidates[0]}`
-        : 'No public key in ~/.ssh. Make one with: ssh-keygen -t ed25519 -f ~/.ssh/texel -C "texel", then run add-ssh-key again.',
+      'add-ssh-key takes --file <key.pub>: ask the user which public key to add, such as ~/.ssh/id_ed25519.pub. With no key yet, the user makes one with: ssh-keygen -t ed25519 -f ~/.ssh/texel -C "texel"',
     );
   }
+  const path = resolve(options.file.replace(/^~(?=$|\/)/, homedir()));
+  const text = await readFile(path, "utf8").catch(() => undefined);
+  if (text === undefined) refuse(`No file at ${path}`);
   // Only the public half ever leaves the computer.
   if (!path.endsWith(".pub") || /PRIVATE KEY/.test(text)) {
     refuse("add-ssh-key takes the public key, a .pub file, never the private key");
@@ -490,8 +489,8 @@ async function waitForInstance(instance, seconds) {
   return current;
 }
 
-function printInstance(instance) {
-  const view = instanceView(instance);
+function printInstance(instance, { jupyterToken = false } = {}) {
+  const view = instanceView(instance, { jupyterToken });
   if (instance.status === "starting") {
     print({
       ...view,
@@ -537,7 +536,9 @@ async function instance(id, options) {
   if (!id || !OUTPUT_ID.test(id)) refuse("instance takes the id of an instance");
   const read = await request("GET", `/instances/${id}`);
   const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? INSTANCE_WAIT_SECONDS;
-  printInstance(options.wait ? await waitForInstance(read, wait) : read);
+  printInstance(options.wait ? await waitForInstance(read, wait) : read, {
+    jupyterToken: options["jupyter-token"] === true,
+  });
 }
 
 async function end(id) {
@@ -563,6 +564,7 @@ const OPTIONS = {
   "min-vram": { type: "string" },
   file: { type: "string" },
   name: { type: "string" },
+  "jupyter-token": { type: "boolean" },
   help: { type: "boolean", short: "h" },
   version: { type: "boolean" },
 };
