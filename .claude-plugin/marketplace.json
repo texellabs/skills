@@ -6,18 +6,18 @@
   },
   "metadata": {
     "description": "Agent skills of Texel, the onchain GPU cloud on Robinhood Chain.",
-    "version": "1.0.5"
+    "version": "1.1.0"
   },
   "plugins": [
     {
       "name": "texel",
-      "description": "Make images, video, voice, and 3D assets with AI models on Texel, and rent NVIDIA GPUs by the second, paid in Texel credits.",
+      "description": "Make images, video, voice, and 3D assets with AI models on Texel, rent NVIDIA GPUs and CPU computers by the second, and ask Texel Brain, paid in Texel credits.",
       "source": "./",
       "strict": false,
       "skills": ["./skills/texel"],
       "homepage": "https://texel.run/docs#skill",
       "license": "MIT",
-      "keywords": ["texel", "gpu", "image", "video", "voice", "3d", "x402"]
+      "keywords": ["texel", "gpu", "computer", "llm", "image", "video", "voice", "3d", "x402"]
     }
   ]
 }

@@ -25,6 +25,12 @@ when Node.js is not there.
 | `GET /instances` | The instances that run, and those that ended in the last day. |
 | `GET /instances/{id}` | One instance: `starting`, then `running` with `ssh`, or `ended`. |
 | `POST /instances/{id}/terminate` | Ends an instance. Its credits stop at that second. |
+| `POST /computers` | Starts a computer: `{"size": "cpu-2"}`, and `"disk": false` to start it without the disk of the wallet. |
+| `GET /computers` | The computers that run, and those that ended in the last day. |
+| `GET /computers/{id}` | One computer: `starting`, then `running` with `ssh`, or `ended`. |
+| `POST /computers/{id}/terminate` | Ends a computer. Its credits stop at that second. |
+| `POST /serverless/texel-brain/v1/chat/completions` | Sends a chat to Texel Brain the way the OpenAI API takes it, and streams the answer when asked. |
+| `GET /serverless/texel-brain` | The state of Texel Brain: `ready`, `starting`, or `off`. No key needed. |
 | `GET /receipts` | The onchain receipts of the wallet. |
 
 A key never buys or refunds credits, and never makes other keys. The wallet does that on
@@ -62,6 +68,20 @@ curl -o lighthouse.jpeg https://texel.run/api/v1/outputs/OUTPUT_ID/file \
 A ready output carries `output.mimeType`, which names the file type: `image/jpeg`, `image/png`,
 `image/webp`, `video/mp4`, `audio/mpeg`, `audio/wav`, or `model/gltf-binary` (GLB).
 
+## Texel Brain with curl
+
+```sh
+curl https://texel.run/api/v1/serverless/texel-brain/v1/chat/completions \
+  -H "Authorization: Bearer $TEXEL_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "texel-brain", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+The answer is the one of the OpenAI API: the words in `choices[0].message.content`, and the tokens
+in `usage`. A request holds up to 16,384 tokens, the prompt and the answer together, and costs 0.08
+credits per million input tokens and 0.12 per million output tokens. The same base URL takes
+`/completions` too, and a chat takes `tools` and `response_format` as the OpenAI API does.
+
 ## Statuses
 
 | Status | Meaning |
@@ -70,9 +90,9 @@ A ready output carries `output.mimeType`, which names the file type: `image/jpeg
 | 401 | No key, or a key that was deleted. |
 | 402 | The wallet has too few Texel credits. |
 | 403 | The key is stopped. |
-| 404 | No output or instance of this wallet has that id. |
-| 409 | 4 outputs are being made already, an instance runs already, or the SSH key was refused. |
-| 429 | The spend cap of the key is spent until 00:00 UTC. |
+| 404 | No output, instance, or computer of this wallet has that id. |
+| 409 | 4 outputs are being made already, an instance or 2 computers run already, or the SSH key was refused. |
+| 429 | The spend cap of the key is spent until 00:00 UTC, or 8 requests to Texel Brain run at once. |
 | 503 | Texel cannot do this right now; try again later. |
 
 The full docs: https://texel.run/docs#api. Texel Serverless, your own model behind one endpoint,

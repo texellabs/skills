@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// The helper of the Texel skill: it makes images, video, voice, and 3D assets, and rents NVIDIA
-// GPUs, through the API of Texel (https://texel.run/docs#api), with the API key in TEXEL_KEY.
-// Node.js 18.3 or later, and no packages. Each command prints one JSON document on stdout. A
-// refusal prints its reason on stderr and exits with 1.
+// The helper of the Texel skill: it makes images, video, voice, and 3D assets, rents NVIDIA GPUs
+// and computers, and asks Texel Brain, through the API of Texel (https://texel.run/docs#api), with
+// the API key in TEXEL_KEY. Node.js 18.3 or later, and no packages. Each command prints one JSON
+// document on stdout. A refusal prints its reason on stderr and exits with 1.
 import { readFileSync } from "node:fs";
 import { readFile, mkdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const VERSION = "1.0.5";
+const VERSION = "1.1.0";
 const SITE = "https://texel.run";
 const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
 
@@ -34,9 +34,11 @@ const POLL_MS = Number(process.env.TEXEL_POLL_MS) || 3_000;
 const REQUEST_MS = 120_000;
 /** The waits before a read that failed goes again: 2, 4, and 8 seconds by default. */
 const READ_RETRIES = [1, 2, 4].map((times) => times * Math.min(POLL_MS, 2_000));
-/** How long make and get wait for an output, and rent for an instance, by default. */
+/** How long make and get wait for an output, and rent and start-computer for a machine, by default. */
 const OUTPUT_WAIT_SECONDS = 1_200;
 const INSTANCE_WAIT_SECONDS = 600;
+/** How long a request to Texel Brain may take: a little longer than Texel gives it. */
+const BRAIN_REQUEST_MS = 340_000;
 
 /** The file types of an output, with the extensions a saved file may take. */
 const EXTENSIONS = {
@@ -55,7 +57,26 @@ const SOURCE_MAX_BYTES = 2 * 1024 * 1024;
 
 const OUTPUT_ID = /^[A-Za-z0-9_-]{1,80}$/;
 
-const USAGE = `Texel skill helper ${VERSION}: outputs and GPU rentals on Texel, paid in Texel credits.
+/**
+ * The sizes of a computer, the smallest first, with their listed rates. The API lists none, so the
+ * helper holds them; a test of Texel holds them equal to the sizes the gateway starts.
+ */
+const COMPUTER_SIZES = [
+  { id: "cpu-2", name: "2 vCPU, 4 GB", vcpus: 2, ramGb: 4, diskGb: 20, rateCreditsPerHour: 0.06 },
+  { id: "cpu-4", name: "4 vCPU, 8 GB", vcpus: 4, ramGb: 8, diskGb: 40, rateCreditsPerHour: 0.12 },
+  { id: "cpu-8", name: "8 vCPU, 16 GB", vcpus: 8, ramGb: 16, diskGb: 80, rateCreditsPerHour: 0.24 },
+];
+
+/** Texel Brain: its model, and its price in micro-credits per million tokens, as Texel charges it. */
+const BRAIN = {
+  model: "texel-brain",
+  path: "/serverless/texel-brain/v1/chat/completions",
+  inputMicrosPerMillion: 80_000,
+  outputMicrosPerMillion: 120_000,
+};
+
+const USAGE = `Texel skill helper ${VERSION}: outputs, GPU rentals, computers, and Texel Brain on Texel,
+paid in Texel credits.
 
 Usage: node texel.mjs <command> [options]
 
@@ -76,15 +97,30 @@ Outputs
 Credits
   balance                                Your Texel credits, and what you spent today
 
-GPU rental
-  gpus                                   The GPUs open to rent, with their rates
+SSH keys, for GPU rentals and computers
   ssh-keys                               Your SSH keys
   add-ssh-key --file <key.pub> [--name <name>]   Adds the public SSH key of that file
+
+GPU rental
+  gpus                                   The GPUs open to rent, with their rates
   rent --gpu <id> | --min-vram <GB>      Rents a GPU and waits until it runs
   instances                              Your instances
   instance <id> [--wait]                 One instance, with its SSH command
     --jupyter-token                      Adds the token of its Jupyter, for the user to read
   end <id>                               Ends an instance
+
+Computers
+  computer-sizes                         The sizes of a computer, with their rates
+  start-computer --size <id>             Starts a computer and waits until it runs
+    --no-disk                            Starts it without the disk of the wallet
+  computers                              Your computers
+  computer <id> [--wait]                 One computer, with its SSH command
+  end-computer <id>                      Ends a computer
+
+Texel Brain
+  brain --prompt <text>                  Asks Texel Brain, and prints its answer and its price
+    --system <text>                      What Texel Brain is told before the prompt
+    --max-tokens <n>                     The most tokens of the answer
 
 Environment
   TEXEL_KEY       Your API key (txk_...), made on ${SITE}/api
@@ -123,7 +159,7 @@ const HINTS = {
  * One request to the API. A route open to everyone sends the key when there is one; any other
  * route needs it, since a request with no key would ask for an x402 payment.
  */
-async function request(method, path, { body, open = false, raw = false } = {}) {
+async function request(method, path, { body, open = false, raw = false, timeoutMs = REQUEST_MS } = {}) {
   if (!KEY && !open) {
     refuse(
       `No API key. Make one on ${SITE}/api (sign in with your wallet, buy Texel credits in Billing, then press Make key), and set TEXEL_KEY to it.`,
@@ -140,7 +176,7 @@ async function request(method, path, { body, open = false, raw = false } = {}) {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(REQUEST_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       response = undefined;
@@ -546,6 +582,138 @@ async function end(id) {
   print(instanceView(await request("POST", `/instances/${id}/terminate`)));
 }
 
+// Computers.
+
+/** A computer as the helper prints it. */
+function computerView(computer) {
+  const { ssh } = computer;
+  return {
+    id: computer.id,
+    size: computer.size,
+    status: computer.status,
+    createdAt: computer.createdAt,
+    runningAt: computer.runningAt,
+    endedAt: computer.endedAt,
+    endReason: computer.endReason,
+    rateCreditsPerHour: credits(computer.rateMicrosPerHour),
+    creditsSoFar: credits(computer.creditsMicros),
+    paidSeconds: computer.paidSeconds,
+    diskGb: computer.diskGb,
+    homeOnDisk: computer.diskId != null,
+    ssh: ssh ? `ssh ${ssh.user}@${ssh.host} -p ${ssh.port}` : null,
+  };
+}
+
+function computerSizes() {
+  print(COMPUTER_SIZES);
+}
+
+async function waitForComputer(computer, seconds) {
+  const until = Date.now() + seconds * 1_000;
+  let current = computer;
+  while (current.status === "starting" && Date.now() + POLL_MS <= until) {
+    await sleep(POLL_MS);
+    current = await readAgain(
+      `/computers/${current.id}`,
+      `The computer goes on at Texel. Read it again with: node texel.mjs computer ${current.id} --wait, or end it with: node texel.mjs end-computer ${current.id}`,
+    );
+  }
+  return current;
+}
+
+function printComputer(computer) {
+  const view = computerView(computer);
+  if (computer.status === "starting") {
+    print({
+      ...view,
+      next: `Still starting. Read it again with: node texel.mjs computer ${computer.id} --wait`,
+    });
+    return;
+  }
+  if (computer.status === "running") {
+    print({
+      ...view,
+      next: `It costs ${view.rateCreditsPerHour} credits an hour until you end it: node texel.mjs end-computer ${computer.id}`,
+    });
+    return;
+  }
+  print(view);
+}
+
+async function startComputer(options) {
+  const ids = COMPUTER_SIZES.map((size) => size.id);
+  if (!options.size) {
+    refuse(`start-computer takes --size <id>: ${ids.join(", ")}. Run computer-sizes for their rates`);
+  }
+  if (!ids.includes(options.size)) {
+    refuse(`No computer size ${options.size}: take ${ids.join(", ")}`);
+  }
+  const { data: keys } = await request("GET", "/ssh-keys");
+  if (keys.length === 0) {
+    refuse("Add a public SSH key first: node texel.mjs add-ssh-key --file ~/.ssh/id_ed25519.pub");
+  }
+  const body = { size: options.size };
+  if (options["no-disk"]) body.disk = false;
+  const started = await request("POST", "/computers", { body });
+  if (options["no-wait"]) {
+    printComputer(started);
+    return;
+  }
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? INSTANCE_WAIT_SECONDS;
+  printComputer(await waitForComputer(started, wait));
+}
+
+async function computers() {
+  const { data } = await request("GET", "/computers");
+  print(data.map(computerView));
+}
+
+async function computer(id, options) {
+  if (!id || !OUTPUT_ID.test(id)) refuse("computer takes the id of a computer");
+  const read = await request("GET", `/computers/${id}`);
+  const wait = wholeNumber(options["wait-seconds"], "wait-seconds") ?? INSTANCE_WAIT_SECONDS;
+  printComputer(options.wait ? await waitForComputer(read, wait) : read);
+}
+
+async function endComputer(id) {
+  if (!id || !OUTPUT_ID.test(id)) refuse("end-computer takes the id of a computer");
+  print(computerView(await request("POST", `/computers/${id}/terminate`)));
+}
+
+// Texel Brain.
+
+/** What a request cost, from its tokens, rounded up to the next micro-credit as Texel charges it. */
+function brainCredits(inputTokens, outputTokens) {
+  const scaled =
+    inputTokens * BRAIN.inputMicrosPerMillion + outputTokens * BRAIN.outputMicrosPerMillion;
+  return credits(Math.ceil(scaled / 1_000_000));
+}
+
+async function brain(options) {
+  if (!options.prompt || !options.prompt.trim()) refuse("brain takes --prompt <text>");
+  const messages = [];
+  if (options.system !== undefined) messages.push({ role: "system", content: options.system });
+  messages.push({ role: "user", content: options.prompt });
+  const body = { model: BRAIN.model, messages };
+  const most = wholeNumber(options["max-tokens"], "max-tokens");
+  if (most !== undefined) body.max_tokens = most;
+  const answer = await request("POST", BRAIN.path, { body, timeoutMs: BRAIN_REQUEST_MS });
+  const choice = answer?.choices?.[0];
+  const inputTokens = answer?.usage?.prompt_tokens ?? 0;
+  const outputTokens = answer?.usage?.completion_tokens ?? 0;
+  print({
+    model: BRAIN.model,
+    answer: choice?.message?.content ?? "",
+    finishReason: choice?.finish_reason ?? null,
+    inputTokens,
+    outputTokens,
+    priceCredits: brainCredits(inputTokens, outputTokens),
+    ...(choice?.finish_reason === "length"
+      ? { note: "The answer stopped at its most tokens. Ask again with a higher --max-tokens." }
+      : {}),
+  });
+}
+
 const OPTIONS = {
   kind: { type: "string" },
   model: { type: "string" },
@@ -565,6 +733,9 @@ const OPTIONS = {
   file: { type: "string" },
   name: { type: "string" },
   "jupyter-token": { type: "boolean" },
+  "no-disk": { type: "boolean" },
+  system: { type: "string" },
+  "max-tokens": { type: "string" },
   help: { type: "boolean", short: "h" },
   version: { type: "boolean" },
 };
@@ -599,6 +770,12 @@ async function main() {
     instances: () => instances(),
     instance: () => instance(argument, options),
     end: () => end(argument),
+    "computer-sizes": () => computerSizes(),
+    "start-computer": () => startComputer(options),
+    computers: () => computers(),
+    computer: () => computer(argument, options),
+    "end-computer": () => endComputer(argument),
+    brain: () => brain(options),
   };
   const run = commands[command];
   if (!run) refuse(`No command ${command}. Run: node texel.mjs --help`);
