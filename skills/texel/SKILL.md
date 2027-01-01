@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Node.js 18.3 or later, access to texel.run, and a Texel API key in TEXEL_KEY.
 metadata:
   author: texellabs
-  version: "1.1.0"
+  version: "1.1.1"
   homepage: https://texel.run/docs#skill
 ---
 
@@ -181,7 +181,7 @@ USDC on Base. It spends that wallet, so:
 - Ask the user before you pay, by the rules of credits: before every rental and computer, before
   an output over 1 credit, and before outputs or requests to Texel Brain over 2 credits for one
   task.
-- Set the spend cap of the x402 client for each payment: `maxAmountPerPayment: "$4"` covers every
+- Set the spend cap of the x402 client for each payment: `maxAmountPerPayment: "$6"` covers every
   output and request to Texel Brain, and a rental or a computer needs the price of the minutes it
   buys.
 - Each payment is one signature for one exact price, and Texel takes it once.
