@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const SITE = "https://texel.run";
 const API = (process.env.TEXEL_API_URL || `${SITE}/api/v1`).replace(/\/+$/, "");
 
@@ -67,12 +67,14 @@ const COMPUTER_SIZES = [
   { id: "cpu-8", name: "8 vCPU, 16 GB", vcpus: 8, ramGb: 16, diskGb: 80, rateCreditsPerHour: 0.24 },
 ];
 
-/** Texel Brain: its model, and its price in micro-credits per million tokens, as Texel charges it. */
+/** One $TEXEL in the smallest part of it. */
+const WEI_PER_TEXEL = 10n ** 18n;
+
+/** Texel Brain: its model, its route, and the header of an answer that names what it cost. */
 const BRAIN = {
   model: "texel-brain",
   path: "/serverless/texel-brain/v1/chat/completions",
-  inputMicrosPerMillion: 80_000,
-  outputMicrosPerMillion: 120_000,
+  creditsHeader: "x-texel-credits-micros",
 };
 
 const USAGE = `Texel skill helper ${VERSION}: outputs, GPU rentals, computers, and Texel Brain on Texel,
@@ -96,6 +98,7 @@ Outputs
 
 Credits
   balance                                Your Texel credits, and what you spent today
+  level                                  Your level with $TEXEL, and what is left free today
 
 SSH keys, for GPU rentals and computers
   ssh-keys                               Your SSH keys
@@ -157,9 +160,14 @@ const HINTS = {
 
 /**
  * One request to the API. A route open to everyone sends the key when there is one; any other
- * route needs it, since a request with no key would ask for an x402 payment.
+ * route needs it, since a request with no key would ask for an x402 payment. `withHeaders` gives
+ * the headers of the answer beside its data.
  */
-async function request(method, path, { body, open = false, raw = false, timeoutMs = REQUEST_MS } = {}) {
+async function request(
+  method,
+  path,
+  { body, open = false, raw = false, withHeaders = false, timeoutMs = REQUEST_MS } = {},
+) {
   if (!KEY && !open) {
     refuse(
       `No API key. Make one on ${SITE}/api (sign in with your wallet, buy Texel credits in Billing, then press Make key), and set TEXEL_KEY to it.`,
@@ -211,7 +219,7 @@ async function request(method, path, { body, open = false, raw = false, timeoutM
     const hint = HINTS[response.status];
     refuse(`Texel answered ${response.status}: ${message}${hint ? `\n${hint}` : ""}`);
   }
-  return data;
+  return withHeaders ? { data, headers: response.headers } : data;
 }
 
 // Outputs.
@@ -436,7 +444,38 @@ async function balance() {
   });
 }
 
+/** The level of the wallet by its $TEXEL, and what it has left free today. */
+async function level() {
+  const { level, standings, free, resetsAt } = await request("GET", "/level");
+  const { outputs, brainTokens, gpuMicros } = free;
+  print({
+    level,
+    freeToday: {
+      ...(outputs ? { images: outputs.image, videos: outputs.video } : {}),
+      ...(brainTokens ? { brainTokens: brainTokens.left } : {}),
+      ...(gpuMicros ? { gpuTimeInCredits: credits(gpuMicros.left) } : {}),
+      resetsAt,
+    },
+    nextLevel: nextLevelOf(standings),
+  });
+}
+
+/** What the wallet needs for its next level: more $TEXEL, or to keep what it holds until a time. */
+function nextLevelOf(standings) {
+  const next = standings.find((standing) => standing.state !== "on");
+  if (!next) return null;
+  if (next.state === "waiting") return { level: next.level, startsAt: next.startsAt };
+  // The whole $TEXEL it lacks, rounded up, so that much is enough.
+  const needsTexel = Number((BigInt(next.missingWei) + WEI_PER_TEXEL - 1n) / WEI_PER_TEXEL);
+  return { level: next.level, needsTexel };
+}
+
 // GPU rental.
+
+/** The free GPU time that a rental took so far, in credits at its rate; nothing when it took none. */
+function freeTimeView({ freeMicros }) {
+  return freeMicros > 0 ? { freeTimeInCredits: credits(freeMicros) } : {};
+}
 
 /**
  * An instance as the helper prints it. The token of its Jupyter is a credential, so it stays out
@@ -455,6 +494,7 @@ function instanceView(instance, { jupyterToken = false } = {}) {
     endReason: instance.endReason,
     rateCreditsPerHour: credits(instance.rateMicrosPerHour),
     creditsSoFar: credits(instance.creditsMicros),
+    ...freeTimeView(instance),
     paidSeconds: instance.paidSeconds,
     diskGb: instance.diskGb,
     ssh: login ? `ssh ${login}` : null,
@@ -597,6 +637,7 @@ function computerView(computer) {
     endReason: computer.endReason,
     rateCreditsPerHour: credits(computer.rateMicrosPerHour),
     creditsSoFar: credits(computer.creditsMicros),
+    ...freeTimeView(computer),
     paidSeconds: computer.paidSeconds,
     diskGb: computer.diskGb,
     homeOnDisk: computer.diskId != null,
@@ -682,13 +723,6 @@ async function endComputer(id) {
 
 // Texel Brain.
 
-/** What a request cost, from its tokens, rounded up to the next micro-credit as Texel charges it. */
-function brainCredits(inputTokens, outputTokens) {
-  const scaled =
-    inputTokens * BRAIN.inputMicrosPerMillion + outputTokens * BRAIN.outputMicrosPerMillion;
-  return credits(Math.ceil(scaled / 1_000_000));
-}
-
 async function brain(options) {
   if (!options.prompt || !options.prompt.trim()) refuse("brain takes --prompt <text>");
   const messages = [];
@@ -697,17 +731,20 @@ async function brain(options) {
   const body = { model: BRAIN.model, messages };
   const most = wholeNumber(options["max-tokens"], "max-tokens");
   if (most !== undefined) body.max_tokens = most;
-  const answer = await request("POST", BRAIN.path, { body, timeoutMs: BRAIN_REQUEST_MS });
+  const { data: answer, headers } = await request("POST", BRAIN.path, {
+    body,
+    withHeaders: true,
+    timeoutMs: BRAIN_REQUEST_MS,
+  });
   const choice = answer?.choices?.[0];
-  const inputTokens = answer?.usage?.prompt_tokens ?? 0;
-  const outputTokens = answer?.usage?.completion_tokens ?? 0;
   print({
     model: BRAIN.model,
     answer: choice?.message?.content ?? "",
     finishReason: choice?.finish_reason ?? null,
-    inputTokens,
-    outputTokens,
-    priceCredits: brainCredits(inputTokens, outputTokens),
+    inputTokens: answer?.usage?.prompt_tokens ?? 0,
+    outputTokens: answer?.usage?.completion_tokens ?? 0,
+    // 0 when the free tokens of the wallet paid for it.
+    priceCredits: credits(Number(headers.get(BRAIN.creditsHeader))),
     ...(choice?.finish_reason === "length"
       ? { note: "The answer stopped at its most tokens. Ask again with a higher --max-tokens." }
       : {}),
@@ -763,6 +800,7 @@ async function main() {
     get: () => get(argument, options),
     outputs: () => outputs(),
     balance: () => balance(),
+    level: () => level(),
     gpus: () => gpus(),
     "ssh-keys": () => sshKeys(),
     "add-ssh-key": () => addSshKey(options),

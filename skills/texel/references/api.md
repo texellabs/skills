@@ -17,6 +17,7 @@ when Node.js is not there.
 | `GET /outputs/{id}/file` | The file of a ready output itself. |
 | `GET /outputs` | The outputs of the last day, newest first. |
 | `GET /credits?days=1` | The balance in `balanceMicros`, and the spend of each day in `spend`. |
+| `GET /level` | The level of the wallet by its $TEXEL, and what it has left free today. |
 | `GET /gpus` | The GPUs open to rent now, with their rates. No key needed. |
 | `GET /ssh-keys` | The SSH keys of the wallet. |
 | `POST /ssh-keys` | Adds a key: `{"name": "laptop", "publicKey": "ssh-ed25519 AAAA… texel"}`. |
@@ -35,6 +36,29 @@ when Node.js is not there.
 
 A key never buys or refunds credits, and never makes other keys. The wallet does that on
 texel.run, signed in.
+
+## The answer of GET /level
+
+```json
+{
+  "level": 2,
+  "standings": [
+    { "level": 1, "state": "on" },
+    { "level": 2, "state": "on" },
+    { "level": 3, "state": "short", "missingWei": "3800000000000000000000000" }
+  ],
+  "free": {
+    "outputs": { "image": 47, "video": 2 },
+    "brainTokens": { "perDay": 1000000, "left": 812000 },
+    "gpuMicros": null
+  },
+  "resetsAt": "2027-01-03T00:00:00.000Z"
+}
+```
+
+`free` holds what is left today, and null for what the level does not give. A level that waits has
+`"state": "waiting"` and the time it starts in `startsAt`. SKILL.md says what each level asks for.
+What is free goes first, then the credits, and it does not count toward the spend cap of the key.
 
 ## The body of POST /outputs
 
@@ -79,8 +103,10 @@ curl https://texel.run/api/v1/serverless/texel-brain/v1/chat/completions \
 
 The answer is the one of the OpenAI API: the words in `choices[0].message.content`, and the tokens
 in `usage`. A request holds up to 16,384 tokens, the prompt and the answer together, and costs 0.08
-credits per million input tokens and 0.12 per million output tokens. The same base URL takes
-`/completions` too, and a chat takes `tools` and `response_format` as the OpenAI API does.
+credits per million input tokens and 0.12 per million output tokens. Free tokens of level 2 go
+first. The header `X-Texel-Credits-Micros` of an answer that is not streamed names what it cost. The
+same base URL takes `/completions` too, and a chat takes `tools` and `response_format` as the OpenAI
+API does.
 
 ## Statuses
 
@@ -88,11 +114,11 @@ credits per million input tokens and 0.12 per million output tokens. The same ba
 |---|---|
 | 400 | The request is not valid; the message says why. |
 | 401 | No key, or a key that was deleted. |
-| 402 | The wallet has too few Texel credits. |
+| 402 | The wallet has too few Texel credits, and too little left free today. |
 | 403 | The key is stopped. |
 | 404 | No output, instance, or computer of this wallet has that id. |
 | 409 | 4 outputs are being made already, an instance or 2 computers run already, or the SSH key was refused. |
-| 429 | The spend cap of the key is spent until 00:00 UTC, or 8 requests to Texel Brain run at once. |
+| 429 | The spend cap of the key is spent until 00:00 UTC, 8 requests of the wallet to Texel Brain run at once, or 3 on its free tokens, or the free requests of all wallets fill their part of it. |
 | 503 | Texel cannot do this right now; try again later. |
 
 The full docs: https://texel.run/docs#api. Texel Serverless, your own model behind one endpoint,

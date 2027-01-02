@@ -3,7 +3,8 @@
 A rental is a whole NVIDIA GPU on an instance with SSH and Jupyter. PyTorch and CUDA come
 installed, and the disk holds 50 GB. Billing starts the second SSH is ready, at the rate of the GPU
 per hour, in Texel credits. It ends when you end the instance, when the credits run out, or when
-the key that rented it reaches its spend cap.
+the key that rented it reaches its spend cap. A wallet of level 3 has free GPU time every day, which
+goes first: `node scripts/texel.mjs level` prints what is left of it.
 
 Ask the user before you rent: name the GPU, its rate per hour, and about how long the work takes.
 
@@ -39,8 +40,9 @@ node scripts/texel.mjs rent --min-vram 48     # the cheapest GPU free now with 4
 ```
 
 `rent` waits until the instance runs, about 2 to 4 minutes, and prints it with `ssh`, the command
-to connect, and `jupyter`. The credits of the wallet must pay for at least 10 minutes, and a wallet
-runs one instance at a time. If the instance does not run within 10 minutes, read it again with
+to connect, and `jupyter`. The free GPU time and the credits of the wallet must pay for at least 10
+minutes, so `--min-vram` picks among the GPUs they cover that long. A wallet runs one instance at a
+time. If the instance does not run within 10 minutes, read it again with
 `node scripts/texel.mjs instance <id> --wait`. An instance that never runs costs nothing.
 
 ## 4. Use it
@@ -71,14 +73,16 @@ scp -P <port> -i ~/.ssh/texel -r <user>@<host>:~/out ./out
 node scripts/texel.mjs end <id>
 ```
 
-The answer gives `creditsSoFar`, what the rental took. The credits it paid ahead and did not run
-come back to the wallet. Leaving SSH does not end an instance; only `end` does.
+The answer gives `creditsSoFar`, what the rental took, and `freeTimeInCredits` when free GPU time
+paid a part of it. What it paid ahead and did not run comes back to the wallet. Leaving SSH does not
+end an instance; only `end` does.
 
 ## Notes
 
 - `instances` lists the instances of the wallet: those that run, and those that ended in the last
   day with their `endReason`.
 - 409 on `rent`: an instance runs already. End it, or use it.
-- 402: the credits do not pay for 10 minutes. The user buys credits on https://texel.run/billing.
+- 402: the free GPU time and the credits do not pay for 10 minutes. The user buys credits on
+  https://texel.run/billing.
 - A GPU that is busy right now refuses the rent and charges nothing. Try another GPU, or
   `--min-vram`.
